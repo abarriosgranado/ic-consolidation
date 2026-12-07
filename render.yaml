@@ -3,4 +3,4 @@ services:
     name: ic-consolidation
     runtime: docker
     plan: free
-    healthCheckPath: /api/example
+    healthCheckPath: /api/health

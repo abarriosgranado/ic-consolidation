@@ -14,20 +14,24 @@ from fastapi.responses import FileResponse, HTMLResponse, Response
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel
 from engine import parse_trial_balance, transform, journal_csv
+from contextvars import ContextVar
 
 BASE = Path(__file__).resolve().parent
 DATA = Path(os.getenv('IC_DATA_DIR', BASE / 'data')).resolve()
 ORIGINALS = DATA / 'originals'
 EXPORTS = DATA / 'exports'
-for directory in (DATA, ORIGINALS, EXPORTS):
-    directory.mkdir(parents=True, exist_ok=True)
+DEMO = os.getenv('IC_DEMO') == '1'
+session_state = ContextVar('session_state')
+if not DEMO:
+    for directory in (DATA, ORIGINALS, EXPORTS):
+        directory.mkdir(parents=True, exist_ok=True)
 DB = DATA / 'consolidation.sqlite3'
 app = FastAPI(title='IC - Consolidation', version='0.1.0')
 app.mount('/static', StaticFiles(directory=str(BASE / 'static')), name='static')
 
 
 def connection():
-    db = sqlite3.connect(DB)
+    db = session_state.get()['db'] if DEMO else sqlite3.connect(DB)
     db.row_factory = sqlite3.Row
     db.execute('PRAGMA foreign_keys=ON')
     return db
@@ -63,7 +67,30 @@ def init_db():
 def now():
     return datetime.now(timezone.utc).isoformat(timespec='seconds')
 
-init_db()
+if not DEMO:
+    init_db()
+
+
+def store_bytes(path, content):
+    if DEMO:
+        blobs = session_state.get()['blobs']
+        if sum(map(len, blobs.values())) + len(content) > 5_000_000:
+            raise HTTPException(413, 'Demo session memory limit reached; reset the session')
+        blobs[str(path)] = content
+    else:
+        Path(path).write_bytes(content)
+
+
+def read_bytes(path):
+    return session_state.get()['blobs'][str(path)] if DEMO else Path(path).read_bytes()
+
+
+def download_bytes(path, filename, media_type):
+    if not DEMO:
+        return FileResponse(path, filename=filename, media_type=media_type)
+    from urllib.parse import quote
+    return Response(read_bytes(path), media_type=media_type,
+                    headers={'Content-Disposition': "attachment; filename*=UTF-8''" + quote(filename)})
 
 
 class ProfileIn(BaseModel):
@@ -95,7 +122,13 @@ def get_upload(db, upload_id):
 
 @app.get('/', response_class=HTMLResponse)
 def homepage():
-    return (BASE / 'static' / 'index.html').read_text(encoding='utf-8')
+    page = (BASE / 'static' / 'index.html').read_text(encoding='utf-8')
+    if DEMO:
+        page = page.replace('Local workspace', 'Demo · sesión temporal')
+        page = page.replace('<main>', '<main><div class="notice">Demo pública: usa datos de prueba. Archivos y mappings solo en memoria durante un máximo de 30 minutos; pueden desaparecer al reiniciar el servicio. Límite por petición: 900 KB. <button onclick="fetch(\'/api/session\',{method:\'DELETE\'}).then(()=>location.reload())">Borrar sesión</button></div>')
+        page = page.replace('permanentemente', 'durante esta sesión temporal').replace('Correspondencias persistentes', 'Correspondencias temporales')
+        page = page.replace('MVP local', 'Demo temporal')
+    return page
 
 
 @app.get('/api/profiles')
@@ -193,16 +226,18 @@ async def import_file(file: UploadFile=File(...), entity: str=Form(...), period:
         get_profile(db,profile_id)
         upload_id=str(uuid.uuid4())
         destination=ORIGINALS / (upload_id+'.'+filename.rsplit('.',1)[-1].lower())
-        destination.write_bytes(content)
+        store_bytes(destination, content)
         db.execute('INSERT INTO uploads VALUES (?,?,?,?,?,?,?,?,?,?,?)',(upload_id,filename,str(destination),hashlib.sha256(content).hexdigest(),profile_id,entity,period,now(),sheet or sheets[0],json.dumps(headers), 'Uploaded'))
     return {'id':upload_id,'filename':filename,'headers':headers,'rows':len(rows),'sheets':sheets,'sheet':sheet or sheets[0]}
 
 
 @app.post('/api/journal')
 def create_run(payload:RunIn):
+    if payload.mode not in ('signed', 'debit_credit'):
+        raise HTTPException(422, 'Unsupported trial balance layout')
     with connection() as db:
         uploaded=get_upload(db,payload.upload_id)
-        content=Path(uploaded['file_path']).read_bytes()
+        content=read_bytes(uploaded['file_path'])
         _, headers, rows=parse_trial_balance(content,uploaded['filename'],uploaded['sheet'] if uploaded['sheet']!='CSV' else None)
         for field in (['account','signed'] if payload.mode=='signed' else ['account','debit','credit']):
             index=payload.columns.get(field)
@@ -215,7 +250,7 @@ def create_run(payload:RunIn):
         output_path=None
         if result['valid']:
             output_path=str(EXPORTS/(run_id+'.csv'))
-            Path(output_path).write_bytes(journal_csv(result['journal'],uploaded['period'],uploaded['entity']))
+            store_bytes(output_path,journal_csv(result['journal'],uploaded['period'],uploaded['entity']))
         db.execute('INSERT INTO runs VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)',(run_id,uploaded['id'],now(),json.dumps(payload.columns),payload.mode,json.dumps(result['mapping_used']),json.dumps(result['journal']),json.dumps(result['normalized']),json.dumps(result['errors']),int(result['valid']),result['debit'],result['credit'],output_path))
         db.execute('UPDATE uploads SET status=? WHERE id=?',('Valid' if result['valid'] else 'Review',uploaded['id']))
     return {'id':run_id,'upload_id':uploaded['id'],**result}
@@ -244,7 +279,7 @@ def run_detail(run_id:str):
 def download_original(upload_id:str):
     with connection() as db:
         u=get_upload(db,upload_id)
-    return FileResponse(u['file_path'],filename=u['filename'],media_type='application/octet-stream')
+    return download_bytes(u['file_path'],filename=u['filename'],media_type='application/octet-stream')
 
 
 @app.get('/api/runs/{run_id}/download')
@@ -253,7 +288,7 @@ def download_journal(run_id:str):
         r=db.execute('SELECT output_path FROM runs WHERE id=?',(run_id,)).fetchone()
     if not r or not r['output_path']:
         raise HTTPException(404,'No validated journal CSV for this run')
-    return FileResponse(r['output_path'],filename=f'journal_{run_id[:8]}.csv',media_type='text/csv')
+    return download_bytes(r['output_path'],filename=f'journal_{run_id[:8]}.csv',media_type='text/csv')
 
 
 if __name__=='__main__':

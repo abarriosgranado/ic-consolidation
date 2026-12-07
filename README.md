@@ -24,9 +24,9 @@ Abre http://127.0.0.1:8765. Importa un mapping y un balance, asigna las columnas
 uvicorn demo:app --host 0.0.0.0 --port 7860 --no-access-log
 ```
 
-La demo utiliza exclusivamente un ejemplo ficticio generado en memoria. Permite generar el Journal y descargar su CSV. No admite cargas ni cambios, no importa el servicio local, no crea bases de datos y no guarda datos de usuarios. El proveedor de hosting puede conservar registros técnicos propios.
+La demo ejecuta la misma aplicación: Import, Journal, History y Mapping, con importación Excel/CSV, asignación de cuentas nuevas, regeneración y descarga. Cada navegador dispone de una sesión aislada en memoria (SQLite en RAM y archivos en RAM), que caduca a los 30 minutos y puede borrarse desde la interfaz. No hay persistencia en disco. Usa datos de prueba. Límites públicos: 900 KB por petición, 5000 filas, 100 columnas y 5 MB de archivos por sesión. El proveedor puede conservar registros técnicos propios.
 
-`Dockerfile` y `render.yaml` permiten desplegar la demo en un servicio Docker de Render. No conectar discos persistentes. El contenedor publica únicamente `demo.py` y `engine.py`.
+`Dockerfile` y `render.yaml` despliegan la aplicación en Render con un único proceso. No conectar discos persistentes. El servicio local mantiene su funcionamiento original; `demo.py` activa el almacenamiento temporal aislado.
 
 ## Alcance
 

@@ -1,36 +1,128 @@
-"""Stateless public demonstration; never imports the persistent local service."""
-from fastapi import FastAPI
-from fastapi.responses import HTMLResponse, Response
-from engine import transform, journal_csv
+"""Complete application with isolated memory-only sessions."""
+import asyncio
+from contextlib import asynccontextmanager
+import os
+import secrets
+import sqlite3
+import time
+from io import BytesIO
+from zipfile import ZipFile, BadZipFile
+from urllib.parse import urlsplit
 
-app = FastAPI(title='IC Consolidation Demo')
+os.environ['IC_DEMO'] = '1'
+import app as service
+from fastapi.responses import JSONResponse
 
-
-@app.get('/', response_class=HTMLResponse)
-def homepage():
-    return '''<!doctype html><html lang="es"><meta charset="utf-8">
-    <meta name="viewport" content="width=device-width,initial-scale=1">
-    <title>IC Consolidation · Demo</title>
-    <style>body{font:18px system-ui;max-width:850px;margin:60px auto;padding:24px;background:#f4f6fb;color:#172541}button,a{display:inline-block;padding:14px;background:#254cbf;color:white;border:0;border-radius:8px}table{width:100%;margin:30px 0;text-align:left}td,th{padding:12px;border-bottom:1px solid #ccd}pre{white-space:pre-wrap}</style>
-    <h1>IC · Consolidation</h1><p>Demo pública con datos ficticios. Sin cargas de archivos, base de datos ni persistencia de datos de usuario.</p>
-    <h2>Balance local → cuentas del grupo</h2>
-    <table><tr><th>Cuenta local</th><th>Cuenta grupo</th><th>Debe</th><th>Haber</th></tr>
-    <tr><td>100</td><td>G100</td><td>1.000</td><td>0</td></tr>
-    <tr><td>200</td><td>G200</td><td>0</td><td>1.000</td></tr></table>
-    <button onclick="fetch('/api/example').then(response=>response.json()).then(result=>document.getElementById('result').textContent=JSON.stringify(result,null,2))">Generar Journal</button>
-    <a href="/api/example/download" download>Download CSV</a><pre id="result"></pre>
-    <p>La versión local permite importar Excel/CSV, gestionar mappings y consultar el histórico. El CSV es genérico: validar antes de utilizarlo en un ERP.</p></html>'''
-
-
-@app.get('/api/example')
-def example():
-    return transform([['100', 1000, 0], ['200', 0, 1000]],
-                     {'account': 0, 'debit': 1, 'credit': 2},
-                     {'100': 'G100', '200': 'G200'}, 'debit_credit')
+app = service.app
+sessions = {}
+gate = asyncio.Lock()
+TTL = 1800
+MAX_BODY = 900_000
+from engine import parse_trial_balance as original_parser
 
 
-@app.get('/api/example/download')
-def download():
-    return Response(journal_csv(example()['journal'], '2026-01', 'DEMO'),
-                    media_type='text/csv',
-                    headers={'Content-Disposition': 'attachment; filename="demo-journal.csv"'})
+def bounded_parser(content, filename, sheet_name=None):
+    if filename.lower().endswith('.xlsx'):
+        try:
+            with ZipFile(BytesIO(content)) as archive:
+                if sum(member.file_size for member in archive.infolist()) > 8_000_000:
+                    raise ValueError('Excel too large for the public demo')
+        except BadZipFile as exc:
+            raise ValueError('Invalid Excel file') from exc
+    result = original_parser(content, filename, sheet_name)
+    if len(result[2]) > 5000 or len(result[1]) > 100:
+        raise ValueError('Demo limit: 5000 rows and 100 columns')
+    return result
+
+
+service.parse_trial_balance = bounded_parser
+
+
+def discard(identifier):
+    state = sessions.pop(identifier, None)
+    if state:
+        state['db'].close()
+        state['blobs'].clear()
+
+
+def expire():
+    for identifier, state in list(sessions.items()):
+        if time.monotonic() - state['created'] >= TTL:
+            discard(identifier)
+
+
+async def cleanup():
+    while True:
+        await asyncio.sleep(15)
+        async with gate:
+            expire()
+
+
+@asynccontextmanager
+async def lifespan(application):
+    task = asyncio.create_task(cleanup())
+    try:
+        yield
+    finally:
+        task.cancel()
+        try:
+            await task
+        except asyncio.CancelledError:
+            pass
+        for identifier in list(sessions):
+            discard(identifier)
+
+
+app.router.lifespan_context = lifespan
+
+
+@app.get('/api/health')
+def health():
+    return {'ok': True}
+
+
+@app.middleware('http')
+async def temporary_session(request, call_next):
+    if request.url.path.startswith('/static/') or request.url.path == '/api/health':
+        return await call_next(request)
+    if request.method not in ('GET', 'HEAD'):
+        origin = request.headers.get('origin')
+        if origin and (urlsplit(origin).netloc != request.headers.get('host') or urlsplit(origin).scheme not in ('http', 'https')):
+            return JSONResponse({'detail': 'Origin not allowed'}, status_code=403)
+    body = bytearray()
+    async for chunk in request.stream():
+        body.extend(chunk)
+        if len(body) > MAX_BODY:
+            return JSONResponse({'detail': 'Demo limit: 900 KB per request'}, status_code=413)
+    request._body = bytes(body)
+    async with gate:
+        expire()
+        identifier = request.cookies.get('ic_demo')
+        if request.method == 'DELETE' and request.url.path == '/api/session':
+            discard(identifier)
+            response = JSONResponse({'ok': True})
+            response.delete_cookie('ic_demo')
+            return response
+        fresh = identifier not in sessions
+        if fresh:
+            if len(sessions) >= 20:
+                return JSONResponse({'detail': 'Demo busy; please try later'}, status_code=503)
+            identifier = secrets.token_urlsafe(32)
+            database = sqlite3.connect(':memory:', check_same_thread=False)
+            database.execute('PRAGMA max_page_count=1024')
+            sessions[identifier] = {'db': database, 'blobs': {}, 'created': time.monotonic(), 'requests': 0}
+        state = sessions[identifier]
+        state['requests'] += 1
+        if state['requests'] > 500:
+            return JSONResponse({'detail': 'Demo limit reached; reset your session'}, status_code=429)
+        token = service.session_state.set(state)
+        try:
+            if fresh:
+                service.init_db()
+            response = await call_next(request)
+        finally:
+            service.session_state.reset(token)
+        if fresh:
+            response.set_cookie('ic_demo', identifier, secure=request.url.scheme == 'https', httponly=True, samesite='strict')
+        response.headers['Cache-Control'] = 'no-store'
+        return response

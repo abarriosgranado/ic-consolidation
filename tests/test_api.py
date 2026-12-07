@@ -5,6 +5,7 @@ import pytest
 
 @pytest.fixture
 def client(tmp_path,monkeypatch):
+    monkeypatch.delenv('IC_DEMO', raising=False)
     monkeypatch.setenv('IC_DATA_DIR',str(tmp_path))
     import importlib, app
     importlib.reload(app)
