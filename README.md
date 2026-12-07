@@ -1,11 +1,22 @@
 # IC Consolidation
 
-- Repositorio: https://github.com/abarriosgranado/ic-consolidation
-- Demo pública: https://ic-consolidation.onrender.com
+**[Abrir la aplicación en Render](https://ic-consolidation.onrender.com)**
+
+No necesitas instalar nada ni ejecutar servicios en tu ordenador para utilizar la demo.
 
 Transforma balances locales en asientos con cuentas del grupo. Aplicación independiente para importación Excel/CSV, mapping, validación y exportación.
 
-## Uso local
+## Usar la aplicación
+
+1. Abre la aplicación en Render.
+2. Importa un mapping y un balance Excel/CSV.
+3. Asigna las columnas y genera el Journal.
+4. Download CSV permanece visible; se habilita cuando el asiento es válido.
+
+Usa datos de prueba. En la demo pública, los archivos, mappings e histórico son temporales y están separados por sesión. Puedes eliminarlos con **Borrar sesión**.
+
+<details>
+<summary>Instalación local opcional para desarrollo</summary>
 
 Python 3.11 o posterior:
 
@@ -16,7 +27,9 @@ pip install -r requirements.txt
 python app.py
 ```
 
-Abre http://127.0.0.1:8765. Importa un mapping y un balance, asigna las columnas y genera el Journal. Download CSV permanece visible; se habilita cuando el asiento es válido. Los datos locales se guardan en `data/`, excluido del repositorio. El servicio local no tiene autenticación y no debe exponerse a Internet.
+Este modo es opcional: ejecuta el servicio únicamente en el propio ordenador. Los datos locales se guardan en `data/`, excluido del repositorio. El servicio local no tiene autenticación y no debe exponerse a Internet. Para acceder a la aplicación publicada, utiliza el enlace de Render.
+
+</details>
 
 ## Demo pública sin persistencia
 
