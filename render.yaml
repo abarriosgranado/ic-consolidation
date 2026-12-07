@@ -1,0 +1,6 @@
+services:
+  - type: web
+    name: ic-consolidation
+    runtime: docker
+    plan: free
+    healthCheckPath: /api/example
