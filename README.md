@@ -1,5 +1,8 @@
 # IC Consolidation
 
+- Repositorio: https://github.com/abarriosgranado/ic-consolidation
+- Demo pública: https://ic-consolidation.onrender.com
+
 Transforma balances locales en asientos con cuentas del grupo. Aplicación independiente para importación Excel/CSV, mapping, validación y exportación.
 
 ## Uso local
